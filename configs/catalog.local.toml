@@ -1,0 +1,5 @@
+[catalog]
+name = "synthetic_local"
+type = "sql"
+uri = "sqlite:///data/iceberg-catalog.db"
+warehouse = "data/iceberg-warehouse"

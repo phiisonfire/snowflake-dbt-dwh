@@ -1,0 +1,6 @@
+# Use credentials through PyIceberg environment settings, not committed secrets.
+[catalog]
+name = "synthetic_rest"
+type = "rest"
+uri = "${ICEBERG_REST_URI}"
+warehouse = "${SYNTHETIC_WAREHOUSE}"

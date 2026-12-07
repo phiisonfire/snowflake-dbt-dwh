@@ -1,0 +1,30 @@
+[project]
+name = "snowflake-dbt-dwh"
+version = "0.1.0"
+description = "Medplum-shaped synthetic FHIR history generator with an Iceberg sink"
+readme = "README.md"
+authors = [
+    { name = "Phi Thinkpad", email = "nguyenhongphi2807@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastparquet>=2026.11.0",
+    "ipykernel>=7.4.0",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "pyiceberg[glue,pyiceberg-core,s3fs,sql-sqlite]>=0.10,<0.12",
+]
+
+[project.scripts]
+snowflake-dbt-dwh = "snowflake_dbt_dwh:main"
+medplum-synthetic = "snowflake_dbt_dwh.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.11",
+]

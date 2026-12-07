@@ -1,0 +1,6 @@
+[catalog]
+name = "synthetic_glue"
+type = "glue"
+warehouse = "${SYNTHETIC_WAREHOUSE}"
+"client.region" = "${AWS_REGION}"
+"py-io-impl" = "pyiceberg.io.fsspec.FsspecFileIO"
