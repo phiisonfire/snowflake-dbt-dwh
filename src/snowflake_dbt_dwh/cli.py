@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -35,9 +36,25 @@ def main() -> None:
         ("days", 30),
         ("visits", 3),
         ("sync-minutes", 1440),
+        ("clinics-per-project", 2),
+        ("overlap-minutes", 10),
+        ("lag-minutes", 2),
     ):
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--edge-cases", action="store_true")
+    parser.add_argument("--profile", choices=("core", "requirements"), default="core")
+    parser.add_argument(
+        "--include-types",
+        type=lambda s: tuple(v.strip() for v in s.split(",") if v.strip()),
+        default=(),
+    )
+    parser.add_argument(
+        "--exclude-types",
+        type=lambda s: tuple(v.strip() for v in s.split(",") if v.strip()),
+        default=(),
+    )
+    parser.add_argument("--backfill-start")
+    parser.add_argument("--simulate-windows", action="store_true")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -77,6 +94,7 @@ def main() -> None:
             "events": len(plan.events),
             "batches": len(batches),
             "expected_final_history_counts": plan.expected_counts(),
+            "event_kinds": dict(Counter(e.kind for e in plan.events)),
         }
         print(json.dumps(summary, sort_keys=True), flush=True)
         if args.dry_run:
@@ -89,19 +107,37 @@ def main() -> None:
         for batch, events in batches:
             if batch in completed:
                 continue
+            started = time.monotonic()
             counts = writer.write_batch(events)
             writer.mark_complete(plan, batch)
             completed.add(batch)
             processed += 1
-            print(json.dumps({"batch": batch, "inserted": counts}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "batch": batch,
+                        "inserted": counts,
+                        "duration_seconds": round(time.monotonic() - started, 3),
+                        "outcome": "complete",
+                    }
+                ),
+                flush=True,
+            )
             if args.max_batches is not None and processed >= args.max_batches:
                 break
             if args.sleep_seconds:
                 time.sleep(args.sleep_seconds)
         finished = all(batch in completed for batch, _ in batches)
         if args.verify and finished:
+            verified = writer.verify(plan)
             print(
-                json.dumps({"verified_history_counts": writer.verify(plan)}), flush=True
+                json.dumps(
+                    {
+                        "verified_history_counts": verified,
+                        "reconciliation_mismatches": writer.reconciliation_mismatches,
+                    }
+                ),
+                flush=True,
             )
         print(
             json.dumps({"complete": finished, "processed_batches": processed}),

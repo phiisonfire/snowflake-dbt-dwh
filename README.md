@@ -7,9 +7,43 @@ Glue catalog**. Cũng có cấu hình mẫu cho Iceberg REST catalog.
 Job mô phỏng đầu ra warehouse sync, không cần dựng application hay PostgreSQL.
 Không tạo S3 bucket, Snowflake database hay Medplum private listing.
 
+**Generator v2:** dùng namespace mới, ví dụ `caremate_synthetic_v2`. Job không
+migrate/xóa các bảng v1. Expunge theo hợp đồng Caremate để lại **0 dòng** của
+resource trong history; deletion log giữ dấu vết riêng. Xem
+[ma trận coverage theo requirements](docs/generator-coverage.md).
+
+## Chạy profile requirements
+
+```bash
+uv run medplum-synthetic \
+  --namespace caremate_synthetic_v2 --run-id requirements-demo-01 \
+  --profile requirements --patients 10 --projects 2 --clinics-per-project 2 \
+  --days 14 --visits 3 --edge-cases --simulate-windows --verify
+```
+
+Thêm `--catalog-config configs/catalog.glue.toml` để giữ nguyên output là các
+bảng Iceberg trên S3. Có thể thêm `--dry-run` trước khi ghi dữ liệu. `core` là
+profile mặc định nhỏ gọn; `requirements` bổ sung fixture nghiệp vụ Wave 1/2:
+appointment/no-show/cancel/reschedule, queue, billing/claims, loyalty, engagement,
+lab/specimen, pharmacy, procedure, vaccination, trials/SAE và emergency.
+Các type riêng của Caremate là fixture contracts, chưa được kiểm chứng với schema
+thực tế của fork. Muốn có dữ liệu cohort/churn dài hạn, dùng `--days 400`;
+profile này có nhóm patient chỉ khám lúc đầu kỳ để kiểm thử churn 12 tháng.
+
+`--simulate-windows` mô phỏng cửa sổ `(watermark - overlap, now - lag]`, mặc định
+overlap 10 phút và lag 2 phút. Với backfill nhanh, `--sync-minutes 1440` là mặc
+định; dùng 60 hoặc 5 để kiểm thử tần suất thực tế. Chỉ lấy các phiên bản đã commit.
+Transaction đến quá muộn, ngoài overlap, được đánh dấu `reconciliation_backfill`
+và phục hồi qua một lượt đối soát, không giả vờ đã được incremental capture.
+
+`--backfill-start '2026-01-02T00:00:00Z'` giới hạn lịch sử (inclusive).
+`--include-types 'Patient,Observation'` hoặc `--exclude-types 'Binary,Bot'` lọc
+resource types; không được đặt cả hai. Các type nhạy cảm mặc định Login,
+UserSecurityRequest, JsonWebKey, AsyncJob luôn bị loại, kể cả khi được yêu cầu include.
+
 ## Dữ liệu đầu ra
 
-Mỗi loại resource có một bảng: `patient_history`, `observation_history`,
+Trong profile `core`, mỗi loại resource có một bảng: `patient_history`, `observation_history`,
 `encounter_history`, `condition_history`, `servicerequest_history`,
 `diagnosticreport_history`, `task_history`, `medicationrequest_history`,
 `practitioner_history`, `organization_history`, `project_history`.
@@ -31,9 +65,21 @@ Khác biệt biểu diễn: job lưu UUID dưới dạng string và JSON dưới
 Iceberg, tương tự sample export. Trong Snowflake/dbt, dùng `PARSE_JSON(content)`
 để có `VARIANT`; job không tự tạo các view `SHARE_REDACTED` của Medplum.
 
-Hai bảng `generator_batches`, `generator_controls` là metadata riêng của job,
-không đưa vào dbt clinical sources. Chúng chứa checkpoint và replay guards cho
-expunge/retention, không chứa bản sao clinical payload.
+Các bảng bổ sung không thuộc clinical history sources:
+
+| Bảng | Mục đích |
+| --- | --- |
+| `caremate_warehouse_deletion` | `seq, resource_type, id, project_id, deleted_at`, đúng deletion-feed contract |
+| `generator_batches` | Plan fingerprint và completed batches |
+| `generator_controls` | Durable intent, resource erasure fences và retention cutoffs |
+| `generator_deliveries` | Xác nhận từng deletion/retention event sau khi ghi sink thành công |
+| `generator_cases` | Scenario/outcome/reason code, không lưu source payload bị lỗi hoặc secret |
+| `generator_reconciliation` | Đối soát số live resources của main/source và history/current |
+
+Deletion sequence được cấp một segment xác định theo run ID/seed, mô phỏng sequence
+allocation; không phải sequence phát bởi PostgreSQL thật. Job không dùng MAX(seq)
+làm checkpoint. Sequence thấp commit sau sequence cao vẫn được xử lý. Các control
+tables không được thêm vào pipeline sinh clinical marts.
 
 ## Bắt đầu local
 
@@ -48,7 +94,7 @@ uv run medplum-synthetic --patients 10 --projects 2 --days 14 \
   --visits 3 --edge-cases --dry-run
 
 # Ghi bảng Iceberg thật vào local warehouse; kiểm tra số dòng cuối cùng.
-uv run medplum-synthetic --run-id local-demo-v1 \
+uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id local-demo-v2 \
   --patients 10 --projects 2 --days 14 --visits 3 --edge-cases --verify
 ```
 
@@ -60,7 +106,7 @@ Mặc định một batch tương ứng một ngày **mô phỏng**, không có 
 backfill nhanh và hạn chế small files. Muốn mô phỏng lịch sync 5 phút:
 
 ```bash
-uv run medplum-synthetic --run-id five-minute-v1 \
+uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id five-minute-v2 \
   --patients 10 --projects 2 --days 14 --visits 3 --sync-minutes 5
 ```
 
@@ -81,10 +127,10 @@ export AWS_PROFILE='YOUR_PROFILE'  # Bỏ dòng này nếu dùng runtime role.
 
 uv run medplum-synthetic \
   --catalog-config configs/catalog.glue.toml \
-  --namespace medplum_synthetic \
-  --run-id aws-demo-v1 --seed 42 \
+  --namespace caremate_synthetic_v2 \
+  --run-id aws-demo-v2 --seed 42 --profile requirements \
   --patients 100 --projects 2 --days 30 --visits 3 \
-  --edge-cases --verify
+  --edge-cases --simulate-windows --verify
 ```
 
 Namespace là Glue database; job tạo nếu chưa có. Principal cần quyền Glue đọc/tạo
@@ -128,7 +174,8 @@ vào repository. Tham khảo [PyIceberg configuration](https://py.iceberg.apache
 
 **Giới hạn:** sample chỉ có 100 patient và Observations là vital signs. Tăng số
 patient sẽ tái sử dụng cohort/template; số visits vượt số panel có sẵn sẽ lặp
-panel. Job không tự tạo xét nghiệm máu hoặc Specimen cho các phép đo vital signs.
+panel. Profile requirements thêm lab/specimen riêng bằng fixture, không gắn
+Specimen vào các phép đo vital signs.
 Đây là dữ liệu phục vụ analytics/pipeline testing, chưa phải mô hình clinical hay
 population distribution đã được thẩm định. Không clone toàn bộ 24 resource types
 và không tái tạo internal main-table schema của application.
@@ -139,20 +186,29 @@ và không tái tạo internal main-table schema của application.
 
 | Kịch bản | Đầu ra mong đợi |
 | --- | --- |
-| Soft delete | Thêm tombstone tối thiểu với `meta.deleted: true`, giữ history cũ |
+| Soft delete | Source `content=''` + main.projectId được normalize thành tombstone, không sinh deletion event |
 | Restore | Thêm phiên bản mới sau tombstone |
-| Expunge | Xóa mọi payload version của resource khỏi snapshot hiện tại; chỉ giữ destroy marker tối thiểu |
+| Expunge | Xóa mọi phiên bản, không giữ destroy marker; 0 dòng trong snapshot hiện tại |
+| Patient erasure | Xóa patient và tập resource phụ thuộc đã xác định, từng type có deletion event |
+| Expunge trước lần sync đầu | Payload đến sau deletion vẫn bị chặn |
+| Sequence / rollback | Sequence commit sai thứ tự; gap do rollback; không sinh deletion row cho rollback |
+| Scope | Cùng ID ở project/type khác không bị xóa nhầm |
 | Stale replay sau expunge | Bản ghi cũ bị chặn bởi durable control |
-| History retention | Xóa `Condition` history của project đầu tiên với `last_updated <= cutoff` |
+| History retention | Xóa `Condition` history của project đầu tiên, kiểm tra trước/đúng/sau cutoff |
 | Stale replay sau retention | Bản ghi hết hạn không được nạp lại |
 | Duplicate/late delivery | Không nhân phiên bản; `last_updated` gốc không đổi |
+| Source defects | Quarantine reason codes cho JSON lỗi, thiếu project, destroy marker giả; không ghi payload lỗi ra Iceberg |
+| Redaction / exclusions | Secret canaries bị loại trước khi ghi; Binary.data và excluded types không vào history |
+| Data quality | Có fixture thiếu clinic compartment, thiếu code và orphan reference |
 
 History-only retention có thể xóa cả phiên bản cuối nếu resource không có update
 sau cutoff. Khi đó không thể suy ra trạng thái main table chỉ từ history còn lại.
 Đây là hành vi cố ý của phép DELETE theo cutoff, không phải resource expunge.
 
-Controls được ghi trước thao tác xóa. Checkpoint được commit sau tất cả table
-commits của batch. Khi crash giữa batch, chạy lại giữ nguyên cấu hình để tiếp tục.
+Deletion log và controls được ghi trước thao tác xóa. ACK theo event được ghi sau
+tất cả table commits, rồi mới checkpoint batch. Nếu crash sau khi log đã commit
+nhưng intent chưa ghi, writer tái dựng intent từ log khi restart. Khi crash giữa
+batch, chạy lại giữ nguyên cấu hình để tiếp tục.
 Các resource bị expunge không được tái sử dụng ID; dữ liệu mới cần ID mới.
 
 Xóa ở đây là **logical removal khỏi snapshot hiện tại**. Job không tự expire
@@ -166,11 +222,11 @@ tiếp, không phải application database.
 
 ```bash
 # Chỉ ghi hai batch chưa hoàn thành.
-uv run medplum-synthetic --run-id resume-demo-v1 \
+uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id resume-demo-v2 \
   --patients 10 --projects 2 --days 14 --edge-cases --max-batches 2
 
 # Giữ nguyên mọi tham số dữ liệu, tiếp tục các batch còn lại.
-uv run medplum-synthetic --run-id resume-demo-v1 \
+uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id resume-demo-v2 \
   --patients 10 --projects 2 --days 14 --edge-cases --verify
 
 uv run pytest -q
@@ -186,8 +242,13 @@ không hỗ trợ parallel writers vào cùng namespace.
 Chạy lại completed plan là no-op. Thay đổi dữ liệu/cấu hình với cùng run ID bị
 từ chối; dùng run ID mới để tạo dataset mới. Các run có project/resource IDs riêng
 và có thể chung namespace. Job từ chối sửa table không có ownership marker của
-generator. `--verify` kiểm tra số dòng theo từng history table/project của run;
-tests kiểm tra thêm identity, metadata, references, deletes, replay và resume.
+generator. `--verify` đối soát chính xác keys, timestamps, JSON payload và
+current state với reference oracle từ source facts; kiểm tra deletion feed và
+ACK. Trùng số dòng nhưng sai payload cũng bị phát hiện. Nó lưu reconciliation
+và in chênh lệch lớn hơn 0.1% giữa live main/source và live history/current.
+`--edge-cases` có history purge làm mất latest version của một số resource, nên
+source/main drift là fixture dự kiến và được báo rõ; `complete=true` chỉ xác nhận
+job đã xử lý hết plan, không có nghĩa mọi chỉ số DQ đều bằng 0.
 
 Trong Snowflake, sau khi đăng ký Iceberg catalog/tables, có thể tạo current view:
 

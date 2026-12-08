@@ -38,9 +38,7 @@ def test_real_iceberg_histories_edges_and_replay(catalog, sample_dir):
     rows = conditions.scan().to_arrow().to_pylist()
     expunge = next(e for e in plan.events if e.kind == "expunge")
     erased = [json.loads(r["content"]) for r in rows if r["id"] == expunge.id]
-    assert len(erased) == 1
-    assert "code" not in erased[0]
-    assert erased[0]["meta"]["tag"][0]["code"] == "destroy"
+    assert erased == []
     source_conditions = {
         json.loads(e.row["content"]).get("code", {}).get("text"): e.id
         for e in plan.events
@@ -79,7 +77,7 @@ def test_retry_after_partial_batch_without_ack(catalog, sample_dir, monkeypatch)
     writer = IcebergWriter(catalog, "retry")
     writer.completed(plan)
     for batch, events in plan.batches():
-        if any(e.kind == "expunge" for e in events):
+        if any(e.kind == "expunge" and e.scenario == "expunge" for e in events):
             original = Table.delete
 
             def fail_after_delete(table, *args, original_delete=original, **kwargs):

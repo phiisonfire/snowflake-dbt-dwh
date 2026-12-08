@@ -16,7 +16,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid5
 
-MODEL_VERSION = "medplum-synthetic-v1"
+from .source import DEFAULT_EXCLUDED, SourceVersion, normalize
+
+MODEL_VERSION = "medplum-synthetic-v2"
 ID_NAMESPACE = UUID("df2eb544-87c2-4516-bb43-3da060489bd8")
 
 
@@ -37,6 +39,14 @@ class Settings:
     start: str = "2026-01-01T00:00:00+00:00"
     sync_minutes: int = 1440
     edge_cases: bool = False
+    profile: str = "core"
+    clinics_per_project: int = 2
+    include_types: tuple[str, ...] = ()
+    exclude_types: tuple[str, ...] = ()
+    backfill_start: str | None = None
+    simulate_windows: bool = False
+    overlap_minutes: int = 10
+    lag_minutes: int = 2
 
     def __post_init__(self) -> None:
         if not self.run_id.strip():
@@ -52,6 +62,19 @@ class Settings:
             raise ValueError("visits must be <= days - 2")
         if self.start_time.tzinfo is None:
             raise ValueError("start must include a timezone")
+        if self.profile not in ("core", "requirements"):
+            raise ValueError("profile must be core or requirements")
+        if (
+            self.clinics_per_project < 1
+            or min(self.overlap_minutes, self.lag_minutes) < 0
+        ):
+            raise ValueError("invalid clinic count or window settings")
+        if self.include_types and self.exclude_types:
+            raise ValueError("include_types and exclude_types are mutually exclusive")
+        if self.backfill_start:
+            stamp = datetime.fromisoformat(self.backfill_start)
+            if stamp.tzinfo is None:
+                raise ValueError("backfill_start must include a timezone")
 
     @property
     def start_time(self) -> datetime:
@@ -71,6 +94,9 @@ class Event:
     id: str
     row: dict | None = None
     cutoff: datetime | None = None
+    seq: int | None = None
+    deleted_at: datetime | None = None
+    scenario: str = ""
 
 
 @dataclass
@@ -78,6 +104,7 @@ class Plan:
     settings: Settings
     events: list[Event]
     digest: str
+    source_events: list[Event] | None = None
 
     def batches(self) -> list[tuple[int, list[Event]]]:
         groups: dict[int, list[Event]] = {}
@@ -89,64 +116,14 @@ class Plan:
         return sorted(groups.items())
 
     def expected_counts(self) -> dict[str, int]:
-        """Independent in-memory reference result, including logical removals."""
-        rows: dict[tuple, dict] = {}
-        for event in self.events:
-            if event.kind == "append":
-                row = event.row
-                assert row is not None
-                key = (
-                    event.resource_type,
-                    row["project_id"],
-                    row["id"],
-                    row["version_id"],
-                )
-                rows[key] = row
-            elif event.kind == "expunge":
-                rows = {
-                    k: v
-                    for k, v in rows.items()
-                    if k[:3] != (event.resource_type, event.project_id, event.id)
-                }
-            elif event.kind == "purge":
-                rows = {
-                    k: v
-                    for k, v in rows.items()
-                    if not (
-                        k[:2] == (event.resource_type, event.project_id)
-                        and v["last_updated"] <= event.cutoff
-                    )
-                }
-        # Re-delivery of pre-erasure data must not resurrect it.
-        for event in self.events:
-            if event.kind == "expunge":
-                rows = {
-                    k: v
-                    for k, v in rows.items()
-                    if k[:3] != (event.resource_type, event.project_id, event.id)
-                    or is_destroy(v)
-                }
-            elif event.kind == "purge":
-                rows = {
-                    k: v
-                    for k, v in rows.items()
-                    if not (
-                        k[:2] == (event.resource_type, event.project_id)
-                        and v["last_updated"] <= event.cutoff
-                    )
-                }
-        counts = {e.resource_type.lower() + "_history": 0 for e in self.events}
-        for key in rows:
-            counts[key[0].lower() + "_history"] += 1
-        return dict(sorted(counts.items()))
+        return {table: len(rows) for table, rows in self.expected_rows().items()}
 
+    def expected_rows(self) -> dict[str, list[dict]]:
+        from .oracle import expected_rows
 
-def is_destroy(row: dict) -> bool:
-    return any(
-        t.get("system") == "http://terminology.hl7.org/CodeSystem/iso-21089-lifecycle"
-        and t.get("code") == "destroy"
-        for t in json.loads(row["content"]).get("meta", {}).get("tag", [])
-    )
+        return expected_rows(
+            self.source_events if self.source_events is not None else self.events
+        )
 
 
 class Templates:
@@ -200,6 +177,8 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
     start = settings.start_time
     versions: dict[tuple[str, str], int] = {}
     authors: dict[str, str] = {}
+    clinics: dict[str, list[str]] = {}
+    patient_clinics: dict[str, str] = {}
 
     def uid(label: str) -> str:
         return str(uuid5(ID_NAMESPACE, f"{settings.run_id}:{settings.seed}:{label}"))
@@ -222,13 +201,31 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
                 "tag", [{"system": "urn:synthetic-data", "code": "synthetic"}]
             ),
         }
-        row = {
-            "id": body["id"],
-            "version_id": version,
-            "content": json.dumps(body, sort_keys=True, separators=(",", ":")),
-            "last_updated": at,
-            "project_id": project,
-        }
+        subject = body.get("subject", body.get("for", {})).get("reference", "")
+        clinic = patient_clinics.get(body["id"]) or patient_clinics.get(
+            subject.removeprefix("Patient/")
+        )
+        if settings.profile == "requirements":
+            if (
+                body["resourceType"] == "Organization"
+                and body["id"] in clinics[project]
+            ):
+                clinic = body["id"]
+            clinic = clinic or clinics[project][0]
+            body["meta"].setdefault(
+                "compartment",
+                [
+                    {"reference": f"Organization/{value}"}
+                    for value in (
+                        clinics[project]
+                        if body["resourceType"] == "Practitioner"
+                        else [clinic]
+                    )
+                ],
+            )
+        row = normalize(
+            SourceVersion(key[0], body["id"], version, json.dumps(body), at, project)
+        )
         events.append(
             Event(version, delivery or at, "append", key[0], project, body["id"], row)
         )
@@ -246,6 +243,9 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
         )
         projects.append((project, organization, practitioner))
         authors[project] = practitioner
+        clinics[project] = [organization] + [
+            uid(f"clinic:{n}:{j}") for j in range(1, settings.clinics_per_project)
+        ]
         emit(
             {
                 "resourceType": "Project",
@@ -255,6 +255,19 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
             project,
             start,
         )
+
+        if settings.profile == "requirements":
+            for j, clinic in enumerate(clinics[project][1:], 2):
+                emit(
+                    {
+                        "resourceType": "Organization",
+                        "id": clinic,
+                        "active": True,
+                        "name": f"Synthetic project {n + 1} clinic {j}",
+                    },
+                    project,
+                    start,
+                )
         emit(
             {
                 "resourceType": "Organization",
@@ -279,7 +292,22 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
     for n in range(settings.patients):
         project, organization, practitioner = projects[n % settings.projects]
         patient = uid(f"patient:{n}")
-        registered = start + timedelta(minutes=1, seconds=n)
+        if settings.profile == "requirements":
+            organization = clinics[project][
+                (n // settings.projects) % settings.clinics_per_project
+            ]
+        patient_clinics[patient] = organization
+        registration_day = (
+            min(n % max(1, settings.days // 3), settings.days - settings.visits - 2)
+            if settings.profile == "requirements"
+            else 0
+        )
+        dormant = (
+            settings.profile == "requirements" and settings.days >= 370 and n % 5 == 0
+        )
+        if dormant:
+            registration_day = 0
+        registered = start + timedelta(days=registration_day, minutes=1, microseconds=n)
         source_patient = templates.values["Patient"][
             n % len(templates.values["Patient"])
         ]
@@ -305,9 +333,7 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
             updated_patient["telecom"] = [
                 {"system": "email", "value": f"patient-{n}@example.invalid"}
             ]
-            emit(
-                updated_patient, project, start + timedelta(days=2, hours=17, seconds=n)
-            )
+            emit(updated_patient, project, registered + timedelta(days=2, hours=17))
 
         for index, condition in enumerate(
             templates.by_patient["Condition"].get(source_reference, [])
@@ -337,7 +363,15 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
                 registered + timedelta(seconds=1, microseconds=index),
             )
 
-        visit_days = sorted(rng.sample(range(1, settings.days - 1), settings.visits))
+        visit_days = (
+            list(range(1, settings.visits + 1))
+            if dormant
+            else sorted(
+                rng.sample(
+                    range(registration_day + 1, settings.days - 1), settings.visits
+                )
+            )
+        )
         for visit, day in enumerate(visit_days):
             at = start + timedelta(
                 days=day, hours=rng.randint(8, 16), minutes=rng.randint(0, 59)
@@ -437,8 +471,9 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
             task_body["status"] = "completed"
             emit(task_body, project, at + timedelta(minutes=22))
             encounter_body["status"] = "finished"
-            encounter_body["period"]["end"] = iso(at + timedelta(minutes=30))
-            emit(encounter_body, project, at + timedelta(minutes=30))
+            duration = rng.choice((25, 35, 50))
+            encounter_body["period"]["end"] = iso(at + timedelta(minutes=duration))
+            emit(encounter_body, project, at + timedelta(minutes=duration))
         for index, medication in enumerate(
             templates.by_patient["MedicationRequest"].get(source_reference, [])
         ):
@@ -470,116 +505,60 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
                 ]
             emit(body, project, registered + timedelta(minutes=1, microseconds=index))
 
+    if settings.profile == "requirements":
+        from .workflows import add_workflows
+
+        add_workflows(settings, events, emit, uid, ref, projects, clinics)
+
     if settings.edge_cases:
-        project = projects[0][0]
-        patient = uid("patient:0")
-        # Dedicated resources keep scenario effects separate from normal reports.
-        for label in ("restore", "deleted", "expunge", "retention", "late"):
-            body = {
-                "resourceType": "Condition",
-                "id": uid(f"edge:{label}"),
-                "subject": ref("Patient", patient),
-                "code": {"text": f"Synthetic scenario: {label}"},
-            }
-            row = emit(
-                body,
-                project,
-                start + timedelta(hours=1),
-                delivery=start + timedelta(days=2) if label == "late" else None,
+        from .scenarios import add_scenarios
+
+        add_scenarios(settings, events, emit, uid, ref, projects)
+
+    filtered = []
+    since = (
+        datetime.fromisoformat(settings.backfill_start)
+        if settings.backfill_start
+        else None
+    )
+    excluded = DEFAULT_EXCLUDED | set(settings.exclude_types)
+    for event in events:
+        if (
+            event.resource_type in excluded
+            or settings.include_types
+            and event.resource_type not in settings.include_types
+        ):
+            filtered.append(
+                Event(
+                    event.event_id,
+                    event.at,
+                    "excluded",
+                    event.resource_type,
+                    event.project_id,
+                    event.id,
+                    scenario="type_filter",
+                )
             )
-            if label in ("restore", "deleted"):
-                emit(
-                    {
-                        "resourceType": "Condition",
-                        "id": body["id"],
-                        "meta": {"deleted": True},
-                    },
-                    project,
-                    start + timedelta(days=1, hours=1),
+        elif event.kind == "append" and since and event.row["last_updated"] < since:
+            filtered.append(
+                Event(
+                    event.event_id,
+                    event.at,
+                    "excluded",
+                    event.resource_type,
+                    event.project_id,
+                    event.id,
+                    scenario="backfill_bound",
                 )
-                if label == "restore":
-                    emit(body, project, start + timedelta(days=2, hours=1))
-            elif label == "expunge":
-                at = start + timedelta(days=3, hours=1)
-                events.append(
-                    Event(
-                        uid("expunge-event"),
-                        at,
-                        "expunge",
-                        "Condition",
-                        project,
-                        body["id"],
-                    )
-                )
-                emit(
-                    {
-                        "resourceType": "Condition",
-                        "id": body["id"],
-                        "meta": {
-                            "deleted": True,
-                            "tag": [
-                                {
-                                    "system": "http://terminology.hl7.org/CodeSystem/iso-21089-lifecycle",
-                                    "code": "destroy",
-                                }
-                            ],
-                        },
-                    },
-                    project,
-                    at + timedelta(microseconds=1),
-                )
-                events.append(
-                    Event(
-                        uid("stale-expunge-replay"),
-                        start + timedelta(days=4),
-                        "append",
-                        "Condition",
-                        project,
-                        body["id"],
-                        row,
-                    )
-                )
-            elif label == "late":
-                updated = copy.deepcopy(body)
-                updated["code"]["text"] += " (updated)"
-                emit(updated, project, start + timedelta(days=1, hours=1))
-                # Version 1 arrives after version 2, followed by duplicate delivery.
-                events.append(
-                    Event(
-                        uid("late-replay"),
-                        start + timedelta(days=3),
-                        "append",
-                        "Condition",
-                        project,
-                        body["id"],
-                        row,
-                    )
-                )
-            elif label == "retention":
-                emit(body, project, start + timedelta(days=2, hours=2))
-                cutoff = start + timedelta(days=1)
-                events.append(
-                    Event(
-                        uid("retention-event"),
-                        start + timedelta(days=5),
-                        "purge",
-                        "Condition",
-                        project,
-                        "",
-                        cutoff=cutoff,
-                    )
-                )
-                events.append(
-                    Event(
-                        uid("stale-retention-replay"),
-                        start + timedelta(days=6),
-                        "append",
-                        "Condition",
-                        project,
-                        body["id"],
-                        row,
-                    )
-                )
+            )
+        else:
+            filtered.append(event)
+    events = sorted(filtered, key=lambda e: e.at)
+    source_events = list(events)
+    if settings.simulate_windows:
+        from .simulation import window_deliveries
+
+        events = window_deliveries(events, settings)
 
     # Python's stable sort preserves source order for equal delivery timestamps.
     events.sort(key=lambda e: e.at)
@@ -599,4 +578,4 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
         fingerprint.update(
             json.dumps(asdict(event), sort_keys=True, default=iso).encode()
         )
-    return Plan(settings, events, fingerprint.hexdigest())
+    return Plan(settings, events, fingerprint.hexdigest(), source_events)
