@@ -18,7 +18,7 @@ resource trong history; deletion log giữ dấu vết riêng. Xem
 uv run medplum-synthetic \
   --namespace caremate_synthetic_v2 --run-id requirements-demo-01 \
   --profile requirements --patients 10 --projects 2 --clinics-per-project 2 \
-  --days 14 --visits 3 --edge-cases --simulate-windows --verify
+  --days 14 --visits 3 --edge-cases --verify
 ```
 
 Thêm `--catalog-config configs/catalog.glue.toml` để giữ nguyên output là các
@@ -30,11 +30,11 @@ Các type riêng của Caremate là fixture contracts, chưa được kiểm ch�
 thực tế của fork. Muốn có dữ liệu cohort/churn dài hạn, dùng `--days 400`;
 profile này có nhóm patient chỉ khám lúc đầu kỳ để kiểm thử churn 12 tháng.
 
-`--simulate-windows` mô phỏng cửa sổ `(watermark - overlap, now - lag]`, mặc định
-overlap 10 phút và lag 2 phút. Với backfill nhanh, `--sync-minutes 1440` là mặc
-định; dùng 60 hoặc 5 để kiểm thử tần suất thực tế. Chỉ lấy các phiên bản đã commit.
-Transaction đến quá muộn, ngoài overlap, được đánh dấu `reconciliation_backfill`
-và phục hồi qua một lượt đối soát, không giả vờ đã được incremental capture.
+`--sync-minutes` xác định độ dài batch theo thời điểm event được giao, mặc định
+1440 phút. Với `--edge-cases`, một version có thể xuất hiện ở batch sau dù
+`last_updated` cũ hơn version đã đến trước. Để kiểm thử watermark và overlap,
+chạy pipeline giữa các lượt ghi batch của generator bằng `--max-batches`.
+Pipeline tự áp dụng cửa sổ đọc và xử lý các version ngoài overlap.
 
 `--backfill-start '2026-01-02T00:00:00Z'` giới hạn lịch sử (inclusive).
 `--include-types 'Patient,Observation'` hoặc `--exclude-types 'Binary,Bot'` lọc
@@ -103,7 +103,7 @@ nằm dưới `data/iceberg-warehouse/`. Đây là Iceberg catalog và tables th
 phải chỉ xuất một thư mục Parquet. Toàn bộ `data/` đã được gitignore.
 
 Mặc định một batch tương ứng một ngày **mô phỏng**, không có chờ wall-clock, để
-backfill nhanh và hạn chế small files. Muốn mô phỏng lịch sync 5 phút:
+backfill nhanh và hạn chế small files. Để chia dữ liệu thành batch 5 phút:
 
 ```bash
 uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id five-minute-v2 \
@@ -130,7 +130,7 @@ uv run medplum-synthetic \
   --namespace caremate_synthetic_v2 \
   --run-id aws-demo-v2 --seed 42 --profile requirements \
   --patients 100 --projects 2 --days 30 --visits 3 \
-  --edge-cases --simulate-windows --verify
+  --edge-cases --verify
 ```
 
 Namespace là Glue database; job tạo nếu chưa có. Principal cần quyền Glue đọc/tạo

@@ -9,7 +9,7 @@ không chuyển kiến trúc sang Snowflake internal stage.
 ```bash
 uv run medplum-synthetic --catalog-config configs/catalog.glue.toml \
   --namespace caremate_synthetic_v2 --run-id caremate-cases-01 \
-  --profile requirements --edge-cases --simulate-windows \
+  --profile requirements --edge-cases \
   --patients 10 --projects 2 --clinics-per-project 2 \
   --days 14 --visits 3 --verify
 ```
@@ -22,8 +22,8 @@ không thể thay đổi settings/sample/source plan; dùng run ID mới cho dat
 
 | Requirement | Fixture / kiểm chứng | Phạm vi |
 | --- | --- | --- |
-| WH-REQ-2 | History năm cột, metadata nhất quán; cửa sổ exclusive lower/inclusive upper, commit visibility | Python simulation, không phải truy vấn replica thật |
-| WH-REQ-3 | Overlap/duplicate, immutable version keys; checkpoint sau data commit; restart giữa commit boundaries | Iceberg integration tests trên PyArrow và Fsspec |
+| WH-REQ-2 | History năm cột, metadata nhất quán, version đến trễ với `last_updated` gốc | Fixture theo thời điểm giao; pipeline áp dụng cửa sổ đọc |
+| WH-REQ-3 | Replay, immutable version keys, checkpoint sau data commit và restart giữa các bước commit | Iceberg integration tests trên PyArrow và Fsspec |
 | WH-REQ-4 | Empty TEXT chuyển thành tombstone; project lấy từ main khi JSON thiếu; missing tenant bị reject | Source normalization trước FileIO |
 | WH-REQ-5 | Expunge 0 history rows, exact project/type/id scope, deletion feed + ACK, stale replay/backfill bị chặn | Snapshot hiện tại của Iceberg |
 | WH-REQ-6 | Known secret paths được redact, secret canaries không ra files; excluded types và Binary bytes bị loại | Fixtures có secret giả; không phải DLP cho mọi dạng secret trong source code |
@@ -32,10 +32,10 @@ không thể thay đổi settings/sample/source plan; dùng run ID mới cho dat
 | WH-REQ-9 | Exact history/content oracle, current state, deletion feed/ACK; source/main vs warehouse/current reconciliation, ngưỡng drift 0.1% | Metrics Iceberg, chưa có nightly scheduler/notification service |
 | WH-REQ-11 | Nhiều Organization trong cùng project, meta.compartment; fixture missing clinic/orphan | Input cho row-access tests; không tự tạo Snowflake policies |
 
-Read-replica lag được biểu diễn bằng thời điểm version/event trở nên visible.
-Transaction vượt overlap được phát hiện qua reconciliation và đưa lại bằng
-`reconciliation_backfill`. Đây là một đường khôi phục rõ ràng, không chứng minh
-overlap/lag hữu hạn có thể tự bảo đảm bắt mọi transaction chậm.
+Fixture `late_commit` đưa version cũ vào batch sau version mới. Fixture
+`duplicate_late` gửi lại version cũ với cùng `version_id` và `last_updated`.
+Pipeline chịu trách nhiệm áp dụng watermark, overlap, lag và đọc bù các version
+nằm ngoài cửa sổ.
 
 ## Hard delete / purge
 

@@ -37,8 +37,6 @@ def main() -> None:
         ("visits", 3),
         ("sync-minutes", 1440),
         ("clinics-per-project", 2),
-        ("overlap-minutes", 10),
-        ("lag-minutes", 2),
     ):
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--edge-cases", action="store_true")
@@ -54,7 +52,6 @@ def main() -> None:
         default=(),
     )
     parser.add_argument("--backfill-start")
-    parser.add_argument("--simulate-windows", action="store_true")
     parser.add_argument(
         "--dry-run",
         action="store_true",
