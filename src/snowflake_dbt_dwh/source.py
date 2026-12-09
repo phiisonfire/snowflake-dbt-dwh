@@ -128,14 +128,3 @@ def normalize(version: SourceVersion) -> dict:
         "last_updated": version.last_updated.astimezone(UTC),
         "project_id": project,
     }
-
-
-def extract_window(events, lower: datetime, upper: datetime, visible_at: datetime):
-    """Read-replica fixture: commit visibility AND exclusive/inclusive bounds."""
-    return [
-        e
-        for e in events
-        if e.kind == "append"
-        and e.at <= visible_at
-        and lower < e.row["last_updated"] <= upper
-    ]

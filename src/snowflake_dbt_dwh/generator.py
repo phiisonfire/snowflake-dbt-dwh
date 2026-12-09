@@ -44,9 +44,6 @@ class Settings:
     include_types: tuple[str, ...] = ()
     exclude_types: tuple[str, ...] = ()
     backfill_start: str | None = None
-    simulate_windows: bool = False
-    overlap_minutes: int = 10
-    lag_minutes: int = 2
 
     def __post_init__(self) -> None:
         if not self.run_id.strip():
@@ -64,11 +61,8 @@ class Settings:
             raise ValueError("start must include a timezone")
         if self.profile not in ("core", "requirements"):
             raise ValueError("profile must be core or requirements")
-        if (
-            self.clinics_per_project < 1
-            or min(self.overlap_minutes, self.lag_minutes) < 0
-        ):
-            raise ValueError("invalid clinic count or window settings")
+        if self.clinics_per_project < 1:
+            raise ValueError("clinics_per_project must be positive")
         if self.include_types and self.exclude_types:
             raise ValueError("include_types and exclude_types are mutually exclusive")
         if self.backfill_start:
@@ -553,15 +547,10 @@ def build_plan(settings: Settings, sample_dir: Path) -> Plan:
             )
         else:
             filtered.append(event)
+    # Stable sort preserves source order for equal delivery timestamps.
+    # Deliver late versions as generated, retaining their original last_updated.
     events = sorted(filtered, key=lambda e: e.at)
     source_events = list(events)
-    if settings.simulate_windows:
-        from .simulation import window_deliveries
-
-        events = window_deliveries(events, settings)
-
-    # Python's stable sort preserves source order for equal delivery timestamps.
-    events.sort(key=lambda e: e.at)
     fingerprint = hashlib.sha256(
         json.dumps(
             {

@@ -405,4 +405,3 @@ def add_scenarios(settings, events, emit, uid, ref, projects):
         replace(e, seq=sequence[e.event_id]) if e.event_id in sequence else e
         for e in events
     ]
-    # Window boundary fixtures are exercised by extract_window's independent tests.

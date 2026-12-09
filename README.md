@@ -18,7 +18,7 @@ resource trong history; deletion log giữ dấu vết riêng. Xem
 uv run medplum-synthetic \
   --namespace caremate_synthetic_v2 --run-id requirements-demo-01 \
   --profile requirements --patients 10 --projects 2 --clinics-per-project 2 \
-  --days 14 --visits 3 --edge-cases --simulate-windows --verify
+  --days 14 --visits 3 --edge-cases --verify
 ```
 
 Thêm `--catalog-config configs/catalog.glue.toml` để giữ nguyên output là các
@@ -30,11 +30,13 @@ Các type riêng của Caremate là fixture contracts, chưa được kiểm ch�
 thực tế của fork. Muốn có dữ liệu cohort/churn dài hạn, dùng `--days 400`;
 profile này có nhóm patient chỉ khám lúc đầu kỳ để kiểm thử churn 12 tháng.
 
-`--simulate-windows` mô phỏng cửa sổ `(watermark - overlap, now - lag]`, mặc định
-overlap 10 phút và lag 2 phút. Với backfill nhanh, `--sync-minutes 1440` là mặc
-định; dùng 60 hoặc 5 để kiểm thử tần suất thực tế. Chỉ lấy các phiên bản đã commit.
-Transaction đến quá muộn, ngoài overlap, được đánh dấu `reconciliation_backfill`
-và phục hồi qua một lượt đối soát, không giả vờ đã được incremental capture.
+Generator ghi các phiên bản theo thời điểm delivery/commit đã sinh, giữ nguyên
+`last_updated` và `content.meta.lastUpdated` gốc, kể cả khi phiên bản cũ đến sau
+phiên bản mới. `--edge-cases` cung cấp fixture late/out-of-order và duplicate delivery
+để kiểm thử downstream. Watermark, overlap/lag, incremental capture và phục hồi
+late events qua reconciliation/backfill thuộc data pipeline dùng Snowflake và dbt.
+`--sync-minutes 1440` là mặc định cho replay nhanh; dùng 60 hoặc 5 để chia batch
+theo giờ hoặc 5 phút. Tham số này chỉ điều khiển batch ghi Iceberg.
 
 `--backfill-start '2026-01-02T00:00:00Z'` giới hạn lịch sử (inclusive).
 `--include-types 'Patient,Observation'` hoặc `--exclude-types 'Binary,Bot'` lọc
@@ -130,7 +132,7 @@ uv run medplum-synthetic \
   --namespace caremate_synthetic_v2 \
   --run-id aws-demo-v2 --seed 42 --profile requirements \
   --patients 100 --projects 2 --days 30 --visits 3 \
-  --edge-cases --simulate-windows --verify
+  --edge-cases --verify
 ```
 
 Namespace là Glue database; job tạo nếu chưa có. Principal cần quyền Glue đọc/tạo

@@ -1,4 +1,5 @@
 import json
+import sys
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime
@@ -61,6 +62,49 @@ def test_longitudinal_measurements_stay_together(sample_dir):
         assert values["29463-7"]["value"] in (70, 71, 72)
 
 
+def test_cli_dry_run_builds_requirements_plan(sample_dir, monkeypatch, capsys):
+    from snowflake_dbt_dwh.cli import main
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "medplum-synthetic",
+            "--sample-dir",
+            str(sample_dir),
+            "--patients",
+            "4",
+            "--days",
+            "7",
+            "--visits",
+            "1",
+            "--profile",
+            "requirements",
+            "--edge-cases",
+            "--sync-minutes",
+            "60",
+            "--dry-run",
+        ],
+    )
+    main()
+    summary = json.loads(capsys.readouterr().out)
+    plan = build_plan(
+        Settings(
+            patients=4,
+            days=7,
+            visits=1,
+            profile="requirements",
+            edge_cases=True,
+            sync_minutes=60,
+        ),
+        sample_dir,
+    )
+    assert summary["plan_hash"] == plan.digest
+    assert summary["events"] == len(plan.events)
+    assert summary["batches"] == len(plan.batches())
+    assert summary["expected_final_history_counts"] == plan.expected_counts()
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -70,6 +114,7 @@ def test_longitudinal_measurements_stay_together(sample_dir):
         {"days": 2},
         {"visits": 100},
         {"sync_minutes": 0},
+        {"clinics_per_project": 0},
     ],
 )
 def test_invalid_settings(kwargs):

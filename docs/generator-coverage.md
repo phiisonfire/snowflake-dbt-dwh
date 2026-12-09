@@ -9,7 +9,7 @@ không chuyển kiến trúc sang Snowflake internal stage.
 ```bash
 uv run medplum-synthetic --catalog-config configs/catalog.glue.toml \
   --namespace caremate_synthetic_v2 --run-id caremate-cases-01 \
-  --profile requirements --edge-cases --simulate-windows \
+  --profile requirements --edge-cases \
   --patients 10 --projects 2 --clinics-per-project 2 \
   --days 14 --visits 3 --verify
 ```
@@ -17,13 +17,15 @@ uv run medplum-synthetic --catalog-config configs/catalog.glue.toml \
 Đổi sang catalog.local.toml để chạy cùng pipeline local. Dùng namespace mới cho
 v2; không dùng lại bảng v1 với semantics destroy marker. Run đã có checkpoint
 không thể thay đổi settings/sample/source plan; dùng run ID mới cho dataset mới.
+Việc bỏ cấu hình mô phỏng cửa sổ làm thay đổi plan fingerprint; các run đã có
+checkpoint từ phiên bản trước cần run ID mới.
 
 ## Source / synchronization fixtures
 
 | Requirement | Fixture / kiểm chứng | Phạm vi |
 | --- | --- | --- |
-| WH-REQ-2 | History năm cột, metadata nhất quán; cửa sổ exclusive lower/inclusive upper, commit visibility | Python simulation, không phải truy vấn replica thật |
-| WH-REQ-3 | Overlap/duplicate, immutable version keys; checkpoint sau data commit; restart giữa commit boundaries | Iceberg integration tests trên PyArrow và Fsspec |
+| WH-REQ-2 | History năm cột, metadata nhất quán; fixture late/out-of-order giữ timestamp gốc | Generator cung cấp input; cửa sổ đọc và incremental capture thuộc downstream |
+| WH-REQ-3 | Duplicate delivery, immutable version keys; checkpoint sau data commit; restart giữa commit boundaries | Iceberg integration tests trên PyArrow và Fsspec; watermark/overlap của pipeline kiểm thử ở downstream |
 | WH-REQ-4 | Empty TEXT chuyển thành tombstone; project lấy từ main khi JSON thiếu; missing tenant bị reject | Source normalization trước FileIO |
 | WH-REQ-5 | Expunge 0 history rows, exact project/type/id scope, deletion feed + ACK, stale replay/backfill bị chặn | Snapshot hiện tại của Iceberg |
 | WH-REQ-6 | Known secret paths được redact, secret canaries không ra files; excluded types và Binary bytes bị loại | Fixtures có secret giả; không phải DLP cho mọi dạng secret trong source code |
@@ -32,10 +34,14 @@ không thể thay đổi settings/sample/source plan; dùng run ID mới cho dat
 | WH-REQ-9 | Exact history/content oracle, current state, deletion feed/ACK; source/main vs warehouse/current reconciliation, ngưỡng drift 0.1% | Metrics Iceberg, chưa có nightly scheduler/notification service |
 | WH-REQ-11 | Nhiều Organization trong cùng project, meta.compartment; fixture missing clinic/orphan | Input cho row-access tests; không tự tạo Snowflake policies |
 
-Read-replica lag được biểu diễn bằng thời điểm version/event trở nên visible.
-Transaction vượt overlap được phát hiện qua reconciliation và đưa lại bằng
-`reconciliation_backfill`. Đây là một đường khôi phục rõ ràng, không chứng minh
-overlap/lag hữu hạn có thể tự bảo đảm bắt mọi transaction chậm.
+Late delivery được biểu diễn bằng thời điểm delivery/commit của event muộn hơn
+`last_updated`. Generator ghi event theo thời điểm delivery đó, giữ nguyên timestamp
+gốc, kể cả khi phiên bản mới đã được ghi trước. `--sync-minutes` chỉ chia batch ghi
+Iceberg; generator không lọc theo watermark hay tự phục hồi late events.
+Snowflake/dbt downstream chịu trách nhiệm incremental capture, overlap/lag,
+deduplication và reconciliation/backfill. `--verify` và `generator_reconciliation`
+chỉ kiểm chứng output của generator so với source fixtures, không chạy phục hồi
+late events cho downstream.
 
 ## Hard delete / purge
 
@@ -89,6 +95,8 @@ cohort chỉ có 100 patient; mở rộng số patient tái sử dụng template
 ## Phần thuộc integration/SOP, không phải generator
 
 - WH-REQ-1: BullMQ, opt-in flag, distributed run lock.
+- Watermark, cửa sổ overlap/lag và xử lý late events qua reconciliation/backfill
+  trong data pipeline Snowflake/dbt downstream.
 - PostgreSQL triggers/transaction rollback thật và replica failover.
 - Snowflake PUT/COPY/MERGE, Dynamic Tables, dbt models, security policies và BI.
 - Load/throughput/cost/CPU/freshness benchmarks trên hạ tầng thực tế.

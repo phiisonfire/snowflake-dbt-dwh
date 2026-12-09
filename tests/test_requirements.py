@@ -1,7 +1,7 @@
 import json
 from collections import defaultdict
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID, uuid5
 
 import pyarrow as pa
@@ -15,7 +15,6 @@ from snowflake_dbt_dwh.source import (
     CANARY,
     DEFAULT_EXCLUDED,
     SourceVersion,
-    extract_window,
     normalize,
 )
 
@@ -313,34 +312,28 @@ def test_empty_source_tombstone_and_secret_redaction():
         normalize(source_version("Bot", {"code": CANARY}))
 
 
-def test_window_boundaries_and_commit_visibility():
-    stamp = Settings().start_time
-    lower, upper = stamp + timedelta(minutes=10), stamp + timedelta(minutes=20)
-    source = []
-    for n, when in enumerate((lower, upper, upper + timedelta(microseconds=1))):
-        row = normalize(replace(source_version(), last_updated=when))
-        source.append(
-            Event(
-                str(n), upper, "append", "Condition", row["project_id"], row["id"], row
-            )
-        )
-    source.append(
-        replace(source[1], event_id="uncommitted", at=upper + timedelta(minutes=1))
+@pytest.mark.parametrize("sync_minutes", [5, 60, 1440])
+def test_late_versions_keep_source_timestamps_and_delivery_batches(
+    sample_dir, sync_minutes
+):
+    plan = build_plan(settings(sync_minutes=sync_minutes), sample_dir)
+    late = next(e for e in plan.events if e.scenario == "late_commit")
+    assert late.at == plan.settings.start_time + timedelta(days=2)
+    assert late.row["last_updated"] == plan.settings.start_time + timedelta(hours=1)
+    assert (
+        datetime.fromisoformat(json.loads(late.row["content"])["meta"]["lastUpdated"])
+        == late.row["last_updated"]
     )
-    assert [e.event_id for e in extract_window(source, lower, upper, upper)] == ["1"]
-
-
-def test_window_reconciliation_recovers_long_transaction(sample_dir):
-    plan = build_plan(settings(simulate_windows=True, sync_minutes=60), sample_dir)
-    assert any(e.scenario == "reconciliation_backfill" for e in plan.events)
-    # Delivered source versions cover the final reference state, despite deletes
-    # being committed before some late versions become visible.
-    from snowflake_dbt_dwh.oracle import canonical, expected_rows
-
-    actual = expected_rows(plan.events)
-    assert {t: sorted(map(canonical, rows)) for t, rows in actual.items()} == {
-        t: sorted(map(canonical, rows)) for t, rows in plan.expected_rows().items()
-    }
+    newer = next(
+        e
+        for e in plan.events
+        if e.id == late.id and e.row["last_updated"] > late.row["last_updated"]
+    )
+    assert newer.at < late.at
+    batches = {e.event_id: batch for batch, events in plan.batches() for e in events}
+    assert batches[newer.event_id] < batches[late.event_id]
+    assert batches[late.event_id] == 2 * 24 * 60 // sync_minutes
+    assert not any(e.scenario == "reconciliation_backfill" for e in plan.events)
 
 
 def test_ambiguous_timestamp_is_reported_not_ordered_by_uuid():
