@@ -171,7 +171,9 @@ class IcebergWriter:
     def completed(self, plan: Plan) -> set[int]:
         self.checkpoints.refresh()
         rows = (
-            self.checkpoints.scan(EqualTo("run_id", plan.settings.run_id))
+            self.checkpoints.scan(
+                EqualTo("run_id", plan.checkpoint_key or plan.settings.run_id)
+            )
             .to_arrow()
             .to_pylist()
         )
@@ -187,7 +189,7 @@ class IcebergWriter:
         arrow = pa.Table.from_pylist(
             [
                 {
-                    "run_id": plan.settings.run_id,
+                    "run_id": plan.checkpoint_key or plan.settings.run_id,
                     "batch_id": batch,
                     "plan_hash": plan.digest,
                     "completed_at": datetime.now(UTC),

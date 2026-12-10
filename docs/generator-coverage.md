@@ -94,6 +94,11 @@ cohort chỉ có 100 patient; mở rộng số patient tái sử dụng template
 
 ## Phần thuộc integration/SOP, không phải generator
 
+Generator hỗ trợ patient CRUD qua `--mode incremental --change-id N` sau initial
+load. Cấu hình, checkpoint và retry được lưu qua các lần gọi job. Xem
+[cách chạy và giới hạn](../README.md#initial-load-và-các-đợt-crud-tiếp-theo).
+Patient mới ở incremental chưa tự sinh các workflow Wave 1/2 bên trên.
+
 - WH-REQ-1: BullMQ, opt-in flag, distributed run lock.
 - Watermark, cửa sổ overlap/lag và xử lý late events qua reconciliation/backfill
   trong data pipeline Snowflake/dbt downstream.

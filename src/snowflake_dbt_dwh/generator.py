@@ -99,6 +99,7 @@ class Plan:
     events: list[Event]
     digest: str
     source_events: list[Event] | None = None
+    checkpoint_key: str | None = None
 
     def batches(self) -> list[tuple[int, list[Event]]]:
         groups: dict[int, list[Event]] = {}

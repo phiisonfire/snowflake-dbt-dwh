@@ -24,6 +24,19 @@ def main() -> None:
         "--catalog-config", type=Path, default=Path("configs/catalog.local.toml")
     )
     parser.add_argument("--namespace", default="medplum_synthetic")
+    parser.add_argument("--mode", choices=("initial", "incremental"), default="initial")
+    parser.add_argument(
+        "--change-id",
+        type=int,
+        help="Sequential CRUD round: 1, 2, ...; same ID retries",
+    )
+    for name, default in (
+        ("create-patients", 2),
+        ("update-patients", 1),
+        ("soft-delete-patients", 1),
+        ("expunge-patients", 1),
+    ):
+        parser.add_argument("--" + name, type=int, default=default)
     for name, default in (
         ("run-id", "demo-v1"),
         ("start", "2026-01-01T00:00:00+00:00"),
@@ -55,7 +68,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Build/validate plan without catalog or AWS access",
+        help="Preview only; initial is offline, incremental reads catalog without writing",
     )
     parser.add_argument(
         "--max-batches",
@@ -78,12 +91,31 @@ def main() -> None:
         parser.error("--max-batches must be positive")
     if args.sleep_seconds < 0:
         parser.error("--sleep-seconds cannot be negative")
+    if args.mode == "incremental" and (args.change_id is None or args.change_id < 1):
+        parser.error("--mode incremental requires positive --change-id")
+    if args.mode == "initial" and args.change_id is not None:
+        parser.error("--change-id requires --mode incremental")
     logging.basicConfig(level=logging.WARNING)
     try:
         settings = Settings(
             **{k: getattr(args, k) for k in Settings.__dataclass_fields__}
         )
         plan = build_plan(settings, args.sample_dir)
+        base = plan
+        catalog = None
+        spec = None
+        if args.mode == "incremental":
+            from .continuation import ChangeSpec, prepare_change
+            from .iceberg import open_catalog
+
+            spec = ChangeSpec(
+                args.create_patients,
+                args.update_patients,
+                args.soft_delete_patients,
+                args.expunge_patients,
+            )
+            catalog = open_catalog(args.catalog_config)
+            plan = prepare_change(catalog, args.namespace, base, args.change_id, spec)
         batches = plan.batches()
         summary = {
             "run": asdict(settings),
@@ -92,13 +124,28 @@ def main() -> None:
             "batches": len(batches),
             "expected_final_history_counts": plan.expected_counts(),
             "event_kinds": dict(Counter(e.kind for e in plan.events)),
+            "mode": args.mode,
+            "change_id": args.change_id,
+            "changes": asdict(spec) if spec is not None else None,
         }
         print(json.dumps(summary, sort_keys=True), flush=True)
         if args.dry_run:
             return
         from .iceberg import IcebergWriter, open_catalog
 
-        writer = IcebergWriter(open_catalog(args.catalog_config), args.namespace)
+        if catalog is None:
+            catalog = open_catalog(args.catalog_config)
+        from .continuation import read_journal, save_change
+
+        if args.mode == "initial" and read_journal(
+            catalog, args.namespace, settings.run_id
+        ):
+            raise ValueError(
+                "Run already has CRUD changes; use --mode incremental with the latest --change-id"
+            )
+        writer = IcebergWriter(catalog, args.namespace)
+        if spec is not None:
+            save_change(writer, base, plan, args.change_id, spec, "pending")
         completed = writer.completed(plan)
         processed = 0
         for batch, events in batches:
@@ -136,6 +183,8 @@ def main() -> None:
                 ),
                 flush=True,
             )
+        if spec is not None and finished:
+            save_change(writer, base, plan, args.change_id, spec, "complete")
         print(
             json.dumps({"complete": finished, "processed_batches": processed}),
             flush=True,

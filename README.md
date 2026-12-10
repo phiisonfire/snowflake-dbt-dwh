@@ -77,6 +77,7 @@ Các bảng bổ sung không thuộc clinical history sources:
 | `generator_deliveries` | Xác nhận từng deletion/retention event sau khi ghi sink thành công |
 | `generator_cases` | Scenario/outcome/reason code, không lưu source payload bị lỗi hoặc secret |
 | `generator_reconciliation` | Đối soát số live resources của main/source và history/current |
+| `generator_changes` | Cấu hình, fingerprint và trạng thái từng đợt CRUD; không lưu source payload |
 
 Deletion sequence được cấp một segment xác định theo run ID/seed, mô phỏng sequence
 allocation; không phải sequence phát bởi PostgreSQL thật. Job không dùng MAX(seq)
@@ -115,6 +116,67 @@ uv run medplum-synthetic --namespace caremate_synthetic_v2 --run-id five-minute-
 `--sleep-seconds 300` thêm khoảng chờ giữa các batch có dữ liệu; job không tạo
 commit cho khoảng trống. Đây là replay hữu hạn, không phải daemon sinh dữ liệu
 vô hạn. Có thể chạy theo scheduler với `--max-batches` để tiến dần trong cùng plan.
+
+## Initial load và các đợt CRUD tiếp theo
+
+`--mode initial` (mặc định) nạp dataset history ban đầu. Sau khi hoàn tất, dùng
+`--mode incremental --change-id 1`, rồi `2`, `3`… để thay đổi cùng dataset.
+Giữ nguyên namespace, run ID, sample và mọi tham số tạo initial plan (profile,
+seed, patients, days, visits, sync-minutes, filters và edge-cases). Run đã hoàn
+tất từ trước cũng tiếp tục được nếu initial fingerprint vẫn khớp.
+
+```bash
+# Đặt các biến AWS và SYNTHETIC_WAREHOUSE trước, như hướng dẫn bên dưới.
+job_args=(
+  --catalog-config configs/catalog.glue.toml
+  --namespace caremate_crud_demo --run-id crud-demo-01
+  --seed 42 --profile requirements
+  --patients 10 --projects 2 --clinics-per-project 2
+  --days 14 --visits 3 --sync-minutes 1440
+)
+
+# Nạp initial history.
+uv run medplum-synthetic "${job_args[@]}" --mode initial --verify
+
+# Đợt CRUD đầu tiên; chạy lại cùng lệnh là retry/resume, không tạo thêm thay đổi.
+uv run medplum-synthetic "${job_args[@]}" \
+  --mode incremental --change-id 1 --verify
+
+# Đợt mới dựa trên trạng thái sau đợt 1.
+uv run medplum-synthetic "${job_args[@]}" \
+  --mode incremental --change-id 2 --verify
+```
+
+Incremental hiện mô phỏng CRUD ở mức **Patient**:
+
+| Tham số | Mặc định | Hành vi |
+| --- | --- | --- |
+| `--create-patients` | 2 | Tạo patient IDs mới, kế thừa project/clinic/provider từ patient template đang sống |
+| `--update-patients` | 1 | Đổi email synthetic của patient đang sống, giữ ID và thêm version mới |
+| `--soft-delete-patients` | 1 | Thêm tombstone `meta.deleted=true` cho patient đang sống |
+| `--expunge-patients` | 1 | Xóa mọi version của patient và các resource có reference phụ thuộc trong cùng tenant; ghi deletion feed và ACK |
+
+Update/soft delete/expunge chọn các patient khác nhau từ trạng thái trước đợt
+thay đổi. Mặc định cần ít nhất 3 patient đang sống. Các count có thể bằng 0,
+nhưng mỗi đợt phải có ít nhất một thay đổi. Patient mới chỉ có demographics;
+chưa tự sinh thêm lượt khám, billing hoặc workflow requirements cho patient mới.
+Cascade đi theo các reference tương đối `Type/id` của generator, không thay thế
+quy tắc cascade nghiệp vụ của ứng dụng thật.
+
+Mỗi đợt dùng thời gian mô phỏng sau mốc kết thúc initial plan hoặc event cuối
+trước đó một ngày, không lấy wall clock. Downstream vẫn xử lý late events.
+
+`generator_changes` lưu spec và plan hash trước khi ghi data, chuyển `pending`
+sang `complete` sau khi hoàn tất. Restart tái dựng đúng plan từ initial facts và
+specs đã lưu, không suy đoán từ bảng đang ghi dở. Phải hoàn tất đợt trước trước
+khi chạy đợt tiếp theo; không bỏ số hoặc retry mã cũ khi mã mới hơn đã bắt đầu.
+Có thể đổi CRUD counts cho mã mới, nhưng retry cùng mã phải giữ counts cũ.
+Sau khi đã có CRUD, dùng incremental với mã mới nhất thay vì chạy lại initial.
+
+`--verify` kiểm tra trạng thái tích lũy sau initial và tất cả các đợt CRUD.
+`--dry-run` của initial vẫn offline; incremental cần đọc catalog/checkpoints/
+journal để preview nhưng không ghi bảng hoặc checkpoint. Chỉ chạy một writer
+trong namespace tại một thời điểm. Không xóa thủ công S3 files hay journal để reset.
 
 ## Chạy lên S3 + Glue
 
